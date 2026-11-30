@@ -11,7 +11,9 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", branch = "main" }
+# 钉住已发布的 SDK tag：main 分支的 API（1.19）尚未随 OpenIDEA release 发布，
+# 用它构建的组件无法被当前公开版本安装（见市场审核要求）。
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.55" }
 
 [profile.release]
 opt-level = "s"
