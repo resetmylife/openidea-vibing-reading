@@ -1,0 +1,85 @@
+id = "coder.vibing-reading"
+name = "vibing read"
+version = "0.7.0"
+description = "Read local ebooks (TXT / EPUB) inside OpenIDEA with manual page turning, chapter navigation and adjustable typography."
+authors = ["WorkBuddy"]
+license = "MIT"
+categories = ["tools"]
+engines.openidea = "^1.16"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:reader", "on-view:ebook-txt", "on-view:ebook-epub"]
+
+[capabilities]
+required = ["storage"]
+
+# 设置 › 插件 › vibing read 下生成配置项（字号、老板键等）
+[contributes.settings]
+title = "vibing read"
+
+[[contributes.settings.pages]]
+id = "reader"
+title = "vibing read 设置"
+schema = "settings.schema.json"
+
+[[contributes.settings.pages.actions]]
+title = "打开 / 关闭 vibing read"
+command = "reader-toggle"
+
+[[contributes.settings.pages.actions]]
+title = "测试老板键"
+command = "boss-test"
+
+# 独立阅读入口：命令面板运行 "vibing read: Open Reader" 或从侧栏图标打开，
+# 无需先有文件；页面内点"打开书籍…"即可导入本地 TXT / EPUB。
+[[contributes.views]]
+id = "reader"
+title = "vibing read"
+icon = "icon.svg"
+location = "right"
+web = "web/index.html"
+
+[[contributes.commands]]
+id = "reader-open"
+title = "vibing read: Open Reader"
+category = "vibing read"
+
+[[contributes.commands]]
+id = "reader-toggle"
+title = "vibing read: Toggle (Open / Close)"
+category = "vibing read"
+
+[[contributes.commands]]
+id = "boss-toggle"
+title = "vibing read: Boss Key (Hide / Show Book)"
+category = "vibing read"
+
+[[contributes.commands]]
+id = "boss-test"
+title = "vibing read: Test Boss Key"
+category = "vibing read"
+
+# 注意：不再给命令绑定 Alt+1 —— 该键留给 IDE 原生"工具窗口 vibing read"的
+# 显示/隐藏动作（设置 › 按键映射 › Other › 工具窗口 › vibing read）。
+# 命令面板仍可用 vibing read: Toggle / Open Reader 打开阅读器。
+[[contributes.keymaps]]
+command = "boss-toggle"
+key = "Ctrl+3"
+mac = "Meta+3"
+
+[[contributes.customEditors]]
+id = "ebook-txt"
+title = "vibing read"
+patterns = ["*.txt"]
+priority = "option"
+binary = true
+layout = "tab"
+web = "web/index.html"
+
+[[contributes.customEditors]]
+id = "ebook-epub"
+title = "vibing read"
+patterns = ["*.epub"]
+priority = "default"
+binary = true
+layout = "tab"
+web = "web/index.html"

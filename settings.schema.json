@@ -1,0 +1,23 @@
+{
+  "properties": {
+    "fontSize": {
+      "type": "number",
+      "title": "阅读字号（像素）",
+      "description": "打开书籍时使用的字号，建议 12–30。默认 14。改完重新打开面板生效；工具栏 A-/A+ 可临时微调。",
+      "default": 14
+    },
+    "bossKey": {
+      "type": "string",
+      "title": "老板键组合键",
+      "description": "vibing read 面板内按此组合键隐藏/恢复阅读内容。格式如 Ctrl+3、Ctrl+Alt+B、Meta+Shift+L（Windows/Linux 用 Ctrl，macOS 用 Meta）。改完重新打开面板生效。IDE 全局仍保留 Ctrl+3。",
+      "default": "Ctrl+3"
+    },
+    "bossText": {
+      "type": "string",
+      "title": "老板键伪装内容",
+      "description": "隐藏时显示的伪装文本（用换行分隔多行），模拟代码编辑器界面。",
+      "default": "package com.example.workspace;\n\nimport java.util.List;\nimport java.util.ArrayList;\n\npublic class Application {\n    private final List<String> items = new ArrayList<>();\n\n    public static void main(String[] args) {\n        System.out.println(\"Starting application...\");\n    }\n}",
+      "multiline": true
+    }
+  }
+}
