@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>vibing read</title>
+<script src="./fflate.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    display: flex; flex-direction: column;
+    background: var(--openidea-bg, #fff);
+    color: var(--openidea-fg, #222);
+    font-family: var(--openidea-font-ui, system-ui, sans-serif);
+    font-size: var(--openidea-font-size, 13px);
+  }
+  /* ---------- toolbar ---------- */
+  #toolbar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--openidea-border, #ddd);
+    min-height: var(--openidea-corner-inset-height, 0px);
+    padding-right: max(10px, var(--openidea-corner-inset-width, 0px));
+  }
+  #title { flex: 1; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    color: var(--openidea-fg-muted, #888); font-size: 12px; }
+  button, select {
+    font: inherit; color: inherit;
+    background: var(--openidea-bg-elevated, #f6f6f6);
+    border: 1px solid var(--openidea-border, #ddd);
+    border-radius: 5px; padding: 3px 9px; cursor: pointer;
+  }
+  button:hover { background: var(--openidea-bg-hover, #ececec); }
+  button:disabled { opacity: 0.4; cursor: default; }
+  .sep { width: 1px; height: 18px; background: var(--openidea-border, #ddd); margin: 0 3px; flex: none; }
+  #jump { width: 64px; font: inherit; color: inherit;
+    background: var(--openidea-bg-input, #fff);
+    border: 1px solid var(--openidea-border, #ddd); border-radius: 5px; padding: 3px 6px; }
+  #chapterSel { max-width: 260px; }
+  /* ---------- reader ---------- */
+  #viewport { position: relative; flex: 1; overflow: hidden; cursor: default; }
+  #pages {
+    height: 100%;
+  }
+  /* 虚拟分页：只放当前页纯文本，靠换行排版，不一次性排完整本书 */
+  #pages.virtual { white-space: pre-wrap; overflow-wrap: break-word; }
+  #pages.reading {
+    font-family: var(--read-font, inherit);
+    line-height: var(--read-line, 1.8);
+    font-size: var(--read-size, 17px);
+    text-align: justify;
+    hyphens: auto;
+    padding: 18px 24px 24px;
+  }
+  #pages.reading p { text-indent: 2em; margin: 0; min-height: 1em; }
+  #pages.reading p.gap { height: var(--read-size, 17px); }
+  #pages.reading h1, #pages.reading h2, #pages.reading h3, #pages.reading h4 {
+    text-indent: 0; text-align: center; margin: 0.8em 0 0.6em; break-after: avoid;
+  }
+  #pages.reading img { max-width: 100%; max-height: 60vh; }
+  #pages.reading blockquote { margin: 0.6em 1.5em; color: var(--openidea-fg-muted, #666); }
+  #pages.reading table { border-collapse: collapse; margin: 0.6em 0; }
+  #pages.reading td, #pages.reading th { border: 1px solid var(--openidea-border, #ccc); padding: 2px 6px; }
+  #pages.reading ruby rt { font-size: 0.5em; }
+  /* click zones */
+  .zone { position: absolute; top: 0; bottom: 0; width: 22%; z-index: 2; }
+  #zoneL { left: 0; cursor: pointer; }
+  #zoneR { right: 0; cursor: pointer; }
+  .zone:hover { background: color-mix(in srgb, var(--openidea-accent, #4f6ef7) 6%, transparent); }
+  #pageInfo { min-width: 46px; text-align: center; font-size: 12px; color: var(--openidea-fg-muted, #888); }
+  /* ---------- TOC drawer ---------- */
+  #toc {
+    position: absolute; z-index: 10; top: 0; bottom: 0; left: 0;
+    width: min(320px, 80%); overflow-y: auto;
+    background: var(--openidea-bg-elevated, #f8f8f8);
+    border-right: 1px solid var(--openidea-border, #ddd);
+    box-shadow: 4px 0 16px rgba(0,0,0,0.12);
+    transform: translateX(-100%); transition: transform 0.2s ease;
+  }
+  #toc.open { transform: translateX(0); }
+  #toc h3 { font-size: 13px; padding: 12px 14px 8px; color: var(--openidea-fg-muted, #888); }
+  #toc button.item {
+    display: block; width: 100%; text-align: left; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; border: 0; border-radius: 0; background: none; padding: 7px 14px;
+  }
+  #toc button.item:hover { background: var(--openidea-bg-selected, #e8e8f8); }
+  #toc button.item.cur { color: var(--openidea-accent, #4f6ef7); font-weight: 600; }
+  #tocMask { position: absolute; inset: 0; z-index: 9; display: none; }
+  #tocMask.open { display: block; }
+  /* ---------- boss key blind ---------- */
+  #blind {
+    position: fixed; inset: 0; z-index: 100; display: none;
+    flex-direction: column; gap: 2px; padding: 26px 40px;
+    background: var(--openidea-bg, #fff);
+    color: var(--openidea-fg-muted, #999);
+    font-family: var(--openidea-font-mono, monospace);
+    font-size: 13px; line-height: 1.7;
+  }
+  #blind.show { display: flex; }
+  #blind .fake { opacity: 0.42; white-space: pre; }
+
+  /* ---------- loading / error ---------- */
+  #overlay {
+    position: absolute; inset: 0; z-index: 20;
+    display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center;
+    background: var(--openidea-bg, #fff);
+  }
+  #overlay .msg { color: var(--openidea-fg-muted, #888); max-width: 70%; text-align: center; line-height: 1.6; }
+  .spinner { width: 26px; height: 26px; border-radius: 50%;
+    border: 3px solid var(--openidea-border, #ddd); border-top-color: var(--openidea-accent, #4f6ef7);
+    animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  /* ---------- welcome (no file / tool window) ---------- */
+  #welcome { text-align: center; }
+  #welcome .big {
+    font-size: 40px; line-height: 1; margin-bottom: 6px; opacity: 0.85;
+  }
+  #welcome h2 { font-size: 17px; font-weight: 600; color: var(--openidea-fg-strong, #222); margin-bottom: 8px; }
+  #welcome p { font-size: 12px; color: var(--openidea-fg-muted, #888); line-height: 1.7; margin-bottom: 20px; }
+  #welcome .primary {
+    font-size: 14px; padding: 9px 22px;
+    background: var(--openidea-accent, #4f6ef7); color: var(--openidea-fg-on-accent, #fff);
+    border-color: transparent;
+  }
+  #welcome .primary:hover { filter: brightness(1.08); }
+  #welcome .hint { margin-top: 18px; font-size: 11px; }
+</style>
+</head>
+<body>
+  <div id="toolbar">
+    <button id="btnPrev" title="上一页（← / PageUp）">◀</button>
+    <span id="pageInfo">– / –</span>
+    <button id="btnNext" title="下一页（→ / 空格 / PageDown）">▶</button>
+    <span class="sep"></span>
+    <button id="btnToc" title="目录">目录</button>
+    <button id="btnPrevCh" title="上一章">‹ 章</button>
+    <select id="chapterSel" title="章节"></select>
+    <button id="btnNextCh" title="下一章">章 ›</button>
+    <button id="btnOpen" title="打开本地电子书">打开书籍…</button>
+    <button id="btnBoss" title="老板键：隐藏/显示阅读内容（Ctrl+3）">老板键</button>
+    <button id="btnFontMinus" title="减小字号">A-</button>
+    <button id="btnFontPlus" title="增大字号">A+</button>
+    <button id="btnLine" title="切换行距">行距</button>
+    <input id="jump" type="number" min="1" title="跳转到指定页，回车确认">
+    <span id="title"></span>
+  </div>
+
+  <div id="viewport">
+    <div id="pages" class="reading"></div>
+    <div class="zone" id="zoneL"></div>
+    <div class="zone" id="zoneR"></div>
+    <div id="tocMask"></div>
+    <div id="toc"><h3>目录</h3><div id="tocList"></div></div>
+    <div id="overlay"><div class="spinner"></div><div class="msg">正在加载书籍…</div></div>
+  </div>
+
+  <div id="blind" title="老板键遮蔽屏（再按 Ctrl+3 恢复）">
+    <div class="fake">package com.example.workspace;</div>
+    <div class="fake"> </div>
+    <div class="fake">import java.util.List;</div>
+    <div class="fake">import java.util.ArrayList;</div>
+    <div class="fake"> </div>
+    <div class="fake">public class Application {</div>
+    <div class="fake">    private final List&lt;String&gt; items = new ArrayList&lt;&gt;();</div>
+    <div class="fake"> </div>
+    <div class="fake">    public static void main(String[] args) {</div>
+    <div class="fake">        System.out.println("Starting application...");</div>
+    <div class="fake">    }</div>
+    <div class="fake">}</div>
+  </div>
+
+<script>
+"use strict";
+
+// ============================ state ============================
+const G = 48;                       // column gap = page gutter
+const LINE_HEIGHTS = [1.6, 1.8, 2.0, 2.2];
+const FONT_FAMILIES = [
+  "var(--openidea-font-ui, system-ui, sans-serif)",
+  "Georgia, 'Source Han Serif SC', 'Noto Serif CJK SC', SimSun, serif"
+];
+const state = {
+  book: null,          // { kind:'txt'|'epub', chapters:[{title, html}], title }
+  bookKey: "",         // 持久化用的书籍标识（不含 | 字符）
+  chapter: 0,
+  page: 0,
+  pages: 1,
+  fontSize: 14,
+  lineHeightIdx: 1,
+  fontIdx: 0,
+  saved: new Map(),    // chapter -> last page
+  bossKey: "Ctrl+3",   // 设置页可配置的老板键组合键
+  bossText: "",        // 设置页可配置的伪装文本（%0A 表示换行）
+  pageCache: null,     // 虚拟分页缓存 { chapter, w, h, size, line, pages:[html] }
+};
+
+// 解析组合键字符串（如 "Ctrl+3"、"Meta+Shift+L"）为匹配器
+function parseCombo(combo) {
+  if (!combo) return null;
+  const parts = combo.split("+").map(s => s.trim().toLowerCase());
+  const key = parts.pop();
+  if (!key) return null;
+  return {
+    ctrl: parts.includes("ctrl") || parts.includes("control"),
+    alt: parts.includes("alt") || parts.includes("option"),
+    shift: parts.includes("shift"),
+    meta: parts.includes("meta") || parts.includes("cmd") || parts.includes("super"),
+    key,
+  };
+}
+function comboMatches(e, combo) {
+  if (!combo) return false;
+  const k = (e.key || "").toLowerCase();
+  const keyOk = combo.key.length === 1 ? k === combo.key : k === combo.key;
+  return keyOk && !!e.ctrlKey === combo.ctrl && !!e.altKey === combo.alt &&
+         !!e.shiftKey === combo.shift && !!e.metaKey === combo.meta;
+}
+function applyBossText() {
+  if (!state.bossText) return;              // 未配置则用页面默认伪装文本
+  const box = $("blind");
+  box.innerHTML = state.bossText.split("%0A")
+    .map(line => '<div class="fake">' + (escapeHtml(line) || " ") + "</div>").join("");
+}
+
+const $ = id => document.getElementById(id);
+const viewport = $("viewport"), pagesEl = $("pages");
+
+// =========== 与 wasm 插件的桥接（进度/设置/老板键） ===========
+const clamp = (v, lo, hi, fallback) =>
+  Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fallback;
+const hasBridge = () => !!(window.openidea && typeof window.openidea.postMessage === "function");
+function send(msg) { if (hasBridge()) window.openidea.postMessage(msg); }
+const bookKey = name => (name || "book").replace(/\|/g, "_");
+
+// ============================ file input ============================
+async function readEditorFile() {
+  const size = await window.openidea.document.size();
+  const MAX = 4 * 1024 * 1024, chunks = [];   // 4MB 分块：20MB 只需 5 次桥接往返
+  let off = 0;
+  while (off < size) {
+    const part = await window.openidea.document.readRange(off, Math.min(MAX, size - off));
+    if (!part || !part.length) break;
+    chunks.push(part); off += part.length;
+    if (size > 4 * 1024 * 1024 && chunks.length % 2 === 0) {
+      showLoading("正在读取 " + Math.round(off / size * 100) + "%…");
+      await nextFrame();
+    }
+  }
+  return { name: window.openidea.document.name || "book", bytes: concat(chunks, off) };
+}
+
+async function openByDialog() {
+  if (!window.openidea || typeof window.openidea.openFile !== "function") {
+    showError("当前 OpenIDEA 版本的网页视图不支持文件选择对话框（需要 API 1.16+）。请在 IDE 中直接打开 txt/epub 文件。");
+    return;
+  }
+  try {
+    const picked = await window.openidea.openFile({});
+    if (!picked) return;
+    const data = picked.data instanceof Uint8Array ? picked.data : new Uint8Array(picked.data);
+    loadBook({ name: picked.name || "book", bytes: data });
+  } catch (e) { showError("打开文件失败：" + (e && e.message || e)); }
+}
+
+function concat(chunks, total) {
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out;
+}
+
+// ============================ decoding ============================
+// 用前 64KB 采样判断编码，避免对整本 GBK 书做两次全量解码（20MB 时省一次全量扫描）
+function decode(bytes) {
+  const probe = bytes.subarray(0, Math.min(bytes.length, 65536));
+  let utf8 = true;
+  try { new TextDecoder("utf-8", { fatal: true }).decode(probe); }
+  catch (e) { utf8 = false; }
+  return new TextDecoder(utf8 ? "utf-8" : "gbk").decode(bytes);
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+// ============================ TXT ============================
+// 大文件不再生成几十万个 <p>：只保留纯文本，按"每行一个段落"存数组，
+// 由虚拟分页引擎按当前视口切成页，DOM 里始终只放一页。
+function txtToChapters(name, text) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  // 去掉首尾空行，中间空行保留为段落间隔
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return {
+    kind: "txt",
+    title: name,
+    chapters: [{ title: name.replace(/\.[^.]+$/, ""), lines }],
+  };
+}
+
+// ============================ EPUB ============================
+function parseEpub(bytes) {
+  const zip = fflate.unzipSync(new Uint8Array(bytes));
+  const utf8 = new TextDecoder("utf-8");
+  const readText = p => { const b = zip[p]; return b ? utf8.decode(b) : null; };
+  const xmlDoc = s => new DOMParser().parseFromString(s, "application/xml");
+  const norm = p => p.replace(/^\.\//, "").replace(/\/+/g, "/");
+
+  const container = xmlDoc(readText("META-INF/container.xml"));
+  const rootfile = container.querySelector("rootfile");
+  if (!rootfile) throw new Error("EPUB 缺少 container.xml 中的 rootfile");
+  const opfPath = norm(rootfile.getAttribute("full-path"));
+  const opfDir = opfPath.includes("/") ? opfPath.slice(0, opfPath.lastIndexOf("/") + 1) : "";
+  const opf = xmlDoc(readText(opfPath));
+
+  // manifest
+  const manifest = new Map();   // id -> {href, media, props}
+  for (const it of opf.getElementsByTagName("item")) {
+    manifest.set(it.getAttribute("id"), {
+      href: norm(it.getAttribute("href") || ""),
+      media: it.getAttribute("media-type") || "",
+      props: it.getAttribute("properties") || ""
+    });
+  }
+  // spine
+  const spineIds = [];
+  for (const r of opf.getElementsByTagName("itemref")) spineIds.push(r.getAttribute("idref"));
+
+  // resolve relative path (OPF dir base)
+  const resolve = href => {
+    const base = opfDir + href;
+    const parts = [];
+    for (const seg of base.split("/")) {
+      if (seg === "..") parts.pop();
+      else if (seg && seg !== ".") parts.push(seg);
+    }
+    return parts.join("/");
+  };
+
+  // titles from NCX or nav
+  const titles = new Map();     // resolved chapter path -> title
+  for (const [, m] of manifest) {
+    if (m.media === "application/x-dtbncx+xml" || m.props.includes("nav")) {
+      try {
+        const doc = xmlDoc(readText(resolve(m.href)));
+        for (const np of doc.getElementsByTagName("navPoint")) {
+          const label = np.getElementsByTagName("text")[0];
+          const src = np.getElementsByTagName("content")[0];
+          if (label && src) {
+            const full = resolve(src.getAttribute("src").split("#")[0]);
+            if (!titles.has(full)) titles.set(full, label.textContent.trim());
+          }
+        }
+        if (m.props.includes("nav")) {
+          for (const a of doc.getElementsByTagName("a")) {
+            const href = a.getAttribute("href");
+            if (href) {
+              const full = resolve(href.split("#")[0]);
+              if (!titles.has(full)) titles.set(full, a.textContent.trim());
+            }
+          }
+        }
+      } catch (e) { /* 目录解析失败不影响正文 */ }
+    }
+  }
+
+  const chapters = [];
+  for (const id of spineIds) {
+    const m = manifest.get(id);
+    if (!m || !(m.media.includes("html") || m.media.includes("xml"))) continue;
+    const full = resolve(m.href);
+    if (!zip[full]) continue;
+    chapters.push({
+      title: titles.get(full) || ("第 " + (chapters.length + 1) + " 节"),
+      html: sanitizeChapter(full, readText(full), zip, resolve)
+    });
+  }
+  if (!chapters.length) throw new Error("EPUB 中没有可读的章节内容");
+  return { kind: "epub", title: (opfPath.split("/").pop() || "EPUB").replace(/\.opf$/i, ""), chapters };
+}
+
+function sanitizeChapter(chapterPath, html, zip, resolve) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("script,style,link,meta,iframe,object,embed,form,input,button,audio,video")
+    .forEach(n => n.remove());
+  // 图片：zip 内资源转 data URL
+  const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+                 webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp" };
+  const dir = chapterPath.includes("/") ? chapterPath.slice(0, chapterPath.lastIndexOf("/") + 1) : "";
+  for (const img of doc.querySelectorAll("img")) {
+    const src = img.getAttribute("src") || "";
+    if (!src || /^(https?|data):/i.test(src)) { if (!/^data:/i.test(src)) img.removeAttribute("src"); continue; }
+    try {
+      const path = resolve(dir + src.split("#")[0].split("?")[0]);
+      const bytes = zip[path];
+      const ext = (path.split(".").pop() || "").toLowerCase();
+      if (bytes && bytes.length <= 5 * 1024 * 1024 && MIME[ext]) {
+        let s = "";
+        for (let i = 0; i < bytes.length; i += 0x8000)
+          s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        img.setAttribute("src", "data:" + MIME[ext] + ";base64," + btoa(s));
+      } else img.removeAttribute("src");
+    } catch (e) { img.removeAttribute("src"); }
+  }
+  // 去掉事件属性与 javascript: 链接
+  for (const el of doc.querySelectorAll("*")) {
+    for (const a of [...el.attributes]) {
+      const n = a.name.toLowerCase();
+      if (n.startsWith("on") || ((n === "href" || n === "src") && /^\s*javascript:/i.test(a.value)))
+        el.removeAttribute(a.name);
+    }
+  }
+  return doc.body.innerHTML;
+}
+
+// ============================ load book ============================
+const MAX_TXT_BYTES = 20 * 1024 * 1024;                  // 支持到 20MB 的 TXT
+// 让出一帧给 UI 绘制；rAF 在隐藏 iframe 会被节流，用 setTimeout 兜底避免卡死
+const nextFrame = () => new Promise(r => {
+  let done = false;
+  const finish = () => { if (!done) { done = true; r(); } };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(finish);
+  setTimeout(finish, 50);
+});
+
+async function loadBook(file) {
+  const lower = (file.name || "").toLowerCase();
+  const isEpub = lower.endsWith(".epub");
+  if (!isEpub && file.bytes && file.bytes.length > MAX_TXT_BYTES) {
+    showError("TXT 文件超过 20MB（当前 " + (file.bytes.length / 1024 / 1024).toFixed(1) +
+              "MB），请拆分后再打开。");
+    return;
+  }
+  showLoading("正在读取文本…");
+  await nextFrame();                                     // 让 loading 先画出来
+  try {
+    let book;
+    if (isEpub) {
+      book = parseEpub(file.bytes);
+    } else {
+      const text = decode(file.bytes);
+      showLoading("正在整理内容…");
+      await nextFrame();
+      book = txtToChapters(file.name || "book", text);
+    }
+    showLoading("正在分页…");
+    await nextFrame();
+    state.book = book;
+    state.bookKey = bookKey(file.name);
+    state.saved.clear();
+    openidea_setTitle(book.title);
+    buildChapterUI();
+    // 从欢迎页导入时，重新启用被禁用的翻页/章节控件
+    ["btnPrev", "btnNext", "btnPrevCh", "btnNextCh", "btnToc", "jump", "chapterSel"].forEach(id => {
+      const el = $(id); if (el) el.disabled = false;
+    });
+    openChapter(0);
+    hideOverlay();                                       // 关键：解析完成后必须隐藏遮罩
+    send("toggle-on");                                   // 标记阅读器处于打开状态（供 Alt+1 翻转）
+    send("restore|" + state.bookKey);   // 请求恢复上次阅读位置
+  } catch (e) {
+    showError("解析失败：" + (e && e.message || e));
+  }
+}
+
+// ============================ chapter & pagination ============================
+function buildChapterUI() {
+  const sel = $("chapterSel");
+  sel.innerHTML = "";
+  state.book.chapters.forEach((c, i) => {
+    const o = document.createElement("option");
+    o.value = i; o.textContent = c.title;
+    sel.appendChild(o);
+  });
+  const tocList = $("tocList");
+  tocList.innerHTML = "";
+  state.book.chapters.forEach((c, i) => {
+    const b = document.createElement("button");
+    b.className = "item"; b.textContent = c.title;
+    b.onclick = () => { openChapter(i); toggleToc(false); };
+    tocList.appendChild(b);
+  });
+  const multi = state.book.chapters.length > 1;
+  ["btnToc", "btnPrevCh", "btnNextCh", "chapterSel"].forEach(id => $(id).style.display = multi ? "" : "none");
+}
+
+function openChapter(i) {
+  state.chapter = Math.max(0, Math.min(i, state.book.chapters.length - 1));
+  $("chapterSel").value = state.chapter;
+  state.pageCache = null;                 // 章节变化，分页缓存失效
+  layout(true);
+}
+
+// 估算：给定宽度与字号，一行能放多少个"全角字符"。中文按 1，ASCII 按 0.5。
+function charsPerLine(width, fontSize) {
+  const cjkW = fontSize, asciiW = fontSize * 0.5;
+  return Math.max(8, Math.floor(width / cjkW));
+}
+function visualLines(str, cpl) {
+  let w = 0, lines = 1;
+  for (const ch of str) {
+    w += ch.charCodeAt(0) < 0x2e80 ? 0.5 : 1;
+    if (w > cpl) { lines++; w = 0.5; }
+  }
+  return lines;
+}
+
+// 惰性虚拟分页关键点：打开时只计算"每页覆盖哪些行"的边界（bounds），
+// 不做 escapeHtml、不建对象、不生成上万个页 HTML 字符串；翻页时才转义当前页的十几行。
+// 这样 20MB/35 万行的书，打开时只有一次轻量 O(n) 行数统计，DOM 始终只有一页。
+function buildUnits() {
+  const ch = state.book.chapters[state.chapter];
+  if (state.book.kind === "txt") {
+    // 直接复用原始行数组，零对象创建；渲染时才 escapeHtml
+    return { kind: "txt", items: ch.lines };
+  }
+  // EPUB：把正文按顶层块拆成单位（章节通常远小于 TXT，可接受）
+  const doc = new DOMParser().parseFromString(
+    "<div id='root'>" + ch.html + "</div>", "text/html");
+  const root = doc.getElementById("root");
+  const items = [];
+  for (const node of root.children)
+    items.push({ h: node.outerHTML, t: node.textContent || "" });
+  return { kind: "epub", items };
+}
+
+function virtualPaginate() {
+  const w = viewport.clientWidth, h = viewport.clientHeight;
+  const size = state.fontSize, ln = LINE_HEIGHTS[state.lineHeightIdx];
+  const c = state.pageCache;
+  if (c && c.chapter === state.chapter && c.w === w && c.h === h && c.size === size && c.line === ln) {
+    return c;
+  }
+  const padding = 42;
+  const lineH = size * ln;
+  const maxLines = Math.max(3, Math.floor((h - padding) / lineH));
+  const cpl = charsPerLine(w - 48, size);
+  const { kind, items } = buildUnits();
+
+  // 只统计每项的显示行数，算出每页的 [起始项, 结束项) 边界
+  const bounds = [];
+  let start = 0, used = 0;
+  for (let i = 0; i < items.length; i++) {
+    const t = kind === "txt" ? items[i] : items[i].t;
+    const cost = t.trim() ? Math.max(1, visualLines(t, cpl)) : 0.7;
+    if (used + cost > maxLines && i > start) {
+      bounds.push([start, i]); start = i; used = 0;
+    }
+    used += cost;
+  }
+  if (start < items.length) bounds.push([start, items.length]);
+  if (!bounds.length) bounds.push([0, 0]);
+
+  state.pageCache = { chapter: state.chapter, w, h, size, line: ln, kind, items, bounds };
+  return state.pageCache;
+}
+
+// 只渲染当前页：TXT 行此刻才 escapeHtml，EPUB 用预先解析好的 HTML
+function pageHtml(cache, p) {
+  const [s, e] = cache.bounds[p] || [0, 0];
+  const parts = [];
+  for (let i = s; i < e; i++) {
+    if (cache.kind === "txt") {
+      const line = cache.items[i];
+      parts.push(line.trim() ? "<p>" + escapeHtml(line) + "</p>" : '<p class="gap"></p>');
+    } else {
+      parts.push(cache.items[i].h);
+    }
+  }
+  return parts.join("");
+}
+
+function layout(reset) {
+  const w = viewport.clientWidth, h = viewport.clientHeight;
+  if (!w || !h) return;
+  const c = virtualPaginate();
+  state.pages = c.bounds.length;
+  if (reset) state.page = state.saved.get(state.chapter) || 0;
+  state.page = Math.min(state.page, state.pages - 1);
+  goTo(state.page);
+}
+
+function goTo(p) {
+  state.page = Math.max(0, Math.min(p, state.pages - 1));
+  pagesEl.classList.add("virtual");
+  pagesEl.innerHTML = state.pageCache ? pageHtml(state.pageCache, state.page) : "";
+  pagesEl.scrollTop = 0;
+  state.saved.set(state.chapter, state.page);
+  $("pageInfo").textContent = (state.page + 1) + " / " + state.pages;
+  $("btnPrev").disabled = state.page === 0;
+  $("btnNext").disabled = state.page >= state.pages - 1;
+  $("jump").placeholder = (state.page + 1) + "/" + state.pages;
+  if (state.book) send("progress|" + state.bookKey + "|" + state.chapter + "|" + state.page + "|" + state.pages);
+}
+
+function nextPage() { if (state.page < state.pages - 1) goTo(state.page + 1); else nextChapter(); }
+function prevPage() { if (state.page > 0) goTo(state.page - 1); else prevChapter(); }
+function nextChapter() { if (state.chapter < state.book.chapters.length - 1) { openChapter(state.chapter + 1); } }
+function prevChapter() { if (state.chapter > 0) openChapter(state.chapter - 1); }
+
+// ============================ settings ============================
+function applySettings() {
+  const r = document.documentElement.style;
+  r.setProperty("--read-size", state.fontSize + "px");
+  r.setProperty("--read-line", LINE_HEIGHTS[state.lineHeightIdx]);
+  r.setProperty("--read-font", FONT_FAMILIES[state.fontIdx]);
+  layout(false);
+  send("settings|" + state.fontSize + "|" + state.lineHeightIdx + "|" + state.fontIdx);
+}
+
+// 老板键遮蔽屏：脚本默认按本地处理，IDE 中由插件消息统一控制
+function setBlind(on) { $("blind").classList.toggle("show", on); }
+let blindLocal = false;
+function toggleBlindLocal() { blindLocal = !blindLocal; setBlind(blindLocal); }
+
+// ============================ toc drawer ============================
+function toggleToc(open) {
+  $("toc").classList.toggle("open", open);
+  $("tocMask").classList.toggle("open", open);
+}
+
+// ============================ overlay ============================
+function showLoading(msg) {
+  $("overlay").style.display = "";
+  $("overlay").innerHTML = '<div class="spinner"></div><div class="msg">' + escapeHtml(msg) + "</div>";
+}
+function showError(msg) {
+  $("overlay").style.display = "";
+  $("overlay").innerHTML = '<div class="msg">⚠ ' + escapeHtml(msg) + "</div>";
+}
+function showWelcome() {
+  $("overlay").style.display = "";
+  $("overlay").innerHTML =
+    '<div id="welcome">' +
+      '<div class="big">📖</div>' +
+      '<h2>vibing read</h2>' +
+      '<p>选择一本本地图书开始阅读<br>支持 TXT（自动识别 UTF-8 / GBK）与 EPUB</p>' +
+      '<button class="primary" id="btnWelcomeOpen">打开书籍…</button>' +
+      '<p class="hint">也可以在 IDE 中直接双击 .epub 文件打开</p>' +
+    '</div>';
+  $("btnWelcomeOpen").onclick = openByDialog;
+  // 无书时禁用翻页/章节控件
+  ["btnPrev", "btnNext", "btnPrevCh", "btnNextCh", "btnToc", "jump", "chapterSel"].forEach(id => {
+    const el = $(id); if (el) el.disabled = true;
+  });
+  $("pageInfo").textContent = "– / –";
+  openidea_setTitle("vibing read");
+}
+function hideOverlay() { $("overlay").style.display = "none"; }
+function openidea_setTitle(t) { $("title").textContent = t; }
+
+// ============================ events ============================
+$("btnPrev").onclick = prevPage;
+$("btnNext").onclick = nextPage;
+$("btnPrevCh").onclick = prevChapter;
+$("btnNextCh").onclick = nextChapter;
+$("chapterSel").onchange = e => openChapter(+e.target.value);
+$("btnToc").onclick = () => toggleToc(!$("toc").classList.contains("open"));
+$("tocMask").onclick = () => toggleToc(false);
+$("btnOpen").onclick = openByDialog;
+$("btnFontPlus").onclick = () => { state.fontSize = Math.min(30, state.fontSize + 1); applySettings(); };
+$("btnFontMinus").onclick = () => { state.fontSize = Math.max(12, state.fontSize - 1); applySettings(); };
+$("btnLine").onclick = () => { state.lineHeightIdx = (state.lineHeightIdx + 1) % LINE_HEIGHTS.length; applySettings(); };
+$("btnBoss").onclick = () => {
+  if (hasBridge()) send("boss-toggle");   // 插件切换状态并广播给所有阅读器视图
+  else toggleBlindLocal();                 // 浏览器预览时本地切换
+};
+
+// 接收 wasm 插件回复：恢复进度 / 设置 / 老板键状态
+if (window.openidea && typeof window.openidea.onMessage === "function") {
+  window.openidea.onMessage(msg => {
+    if (typeof msg !== "string") return;
+    const p = msg.split("|");
+    if (p[0] === "restore" && state.book && p.length >= 3) {
+      const ch = clamp(parseInt(p[1], 10), 0, state.book.chapters.length - 1, 0);
+      const pg = Math.max(0, parseInt(p[2], 10) || 0);
+      state.saved.set(ch, pg);
+      openChapter(ch);                      // layout(true) 会读取 saved 并跳到该页
+    } else if (p[0] === "settings" && p.length >= 4) {
+      // 字号以 settings-get 的"最终字号"为准（含手动调整），这里只恢复行距/字体
+      state.lineHeightIdx = clamp(parseInt(p[2], 10), 0, LINE_HEIGHTS.length - 1, state.lineHeightIdx);
+      state.fontIdx = clamp(parseInt(p[3], 10), 0, FONT_FAMILIES.length - 1, state.fontIdx);
+      applySettings();
+    } else if (p[0] === "boss" && p.length >= 2) {
+      setBlind(p[1] === "1");
+    } else if (p[0] === "settings-get" && p.length >= 4) {
+      // settings-get|<size>|<bossKey>|<bossText>
+      const size = clamp(parseInt(p[1], 10), 12, 30, 0);
+      if (size) { state.fontSize = size; applySettings(); }
+      state.bossKey = p[2].replace(/%7C/g, "|").replace(/%0A/g, "\n");
+      state.bossText = p.slice(3).join("|").replace(/%7C/g, "|").replace(/%0A/g, "\n");
+      applyBossText();
+    } else if (p[0] === "toggle-close") {
+      // Alt+1 收起：回到欢迎页（书还在内存，再按打开可继续）
+      showWelcome();
+    } else if (p[0] === "toggle-open") {
+      hideOverlay();
+      if (state.book) {
+        // 从欢迎页恢复：重新启用被禁用的控件
+        ["btnPrev", "btnNext", "btnPrevCh", "btnNextCh", "btnToc", "jump", "chapterSel"].forEach(id => {
+          const el = $(id); if (el) el.disabled = false;
+        });
+        goTo(state.page);
+      } else {
+        showWelcome();
+      }
+    }
+  });
+}
+$("jump").addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    const v = parseInt($("jump").value, 10);
+    if (v >= 1) goTo(v - 1);
+    $("jump").value = ""; $("jump").blur();
+  }
+  e.stopPropagation();
+});
+
+// 键盘翻页 + 面板内老板键（页面获得焦点时生效）
+window.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  // 用户配置的老板键组合键命中时触发（先于翻页处理）
+  if (state.bossKey && comboMatches(e, parseCombo(state.bossKey))) {
+    e.preventDefault();
+    if (hasBridge()) send("boss-toggle");   // 插件切换并广播给所有视图
+    else toggleBlindLocal();
+    return;
+  }
+  switch (e.key) {
+    case "ArrowRight": case "PageDown": case " ":
+      e.preventDefault(); nextPage(); break;
+    case "ArrowLeft": case "PageUp":
+      e.preventDefault(); prevPage(); break;
+    case "Escape":
+      if ($("toc").classList.contains("open")) toggleToc(false);
+      break;
+  }
+});
+
+// 点击区域翻页（左 22% 上一页，右 22% 下一页，中间无动作）
+$("zoneL").addEventListener("click", prevPage);
+$("zoneR").addEventListener("click", nextPage);
+
+// 窗口尺寸变化：重新分页，尽量停留在原位置
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => layout(false), 150);
+});
+
+// ============================ boot ============================
+// 两种启动模式：
+//  1) 自定义编辑器：打开了 txt/epub 文件，document 有字节内容 → 直接加载该文件
+//  2) 工具窗口（命令面板打开）：没有关联文档 → 显示欢迎页，点"打开书籍…"导入
+(async function boot() {
+  try {
+    if (!window.openidea) {
+      showWelcome();   // 浏览器里直接预览走欢迎页
+      return;
+    }
+    applySettings();
+    send("restore-settings");
+    send("boss-state");
+    send("settings-get");   // 读取设置页配置的老板键与伪装文本
+
+    // 探测是否有关联的二进制文档（自定义编辑器模式）
+    let file = null;
+    if (window.openidea.document && typeof window.openidea.document.size === "function") {
+      try {
+        const size = await window.openidea.document.size();
+        if (size > 0) file = await readEditorFile();
+      } catch (_) { /* 工具窗口无文档，忽略 */ }
+    }
+    if (file) {
+      await loadBook(file);
+    } else {
+      showWelcome();
+    }
+  } catch (e) {
+    showWelcome();
+  }
+})();
+</script>
+</body>
+</html>
