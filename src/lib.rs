@@ -144,10 +144,11 @@ impl Views for ReaderPlugin {
                 )?;
             }
             // restore|<book> → 回复 restore|<chapter>|<page>
+            // 无存档时也回复 restore|0|0，让 WebView 结束"等待恢复"状态并开始保存进度。
             ["restore", book] => {
-                if let Some(value) = host::storage::get(&progress_key(book))? {
-                    let _ = host::post_view_message(view, &format!("restore|{value}"));
-                }
+                let value = host::storage::get(&progress_key(book))?
+                    .unwrap_or_else(|| "0|0".into());
+                let _ = host::post_view_message(view, &format!("restore|{value}"));
             }
             // settings|<size>|<line-height index>|<font index>
             ["settings", size, line, font] => {
@@ -203,5 +204,44 @@ mod tests {
     fn boss_flag_encoding() {
         assert_eq!(enabled(true), "1");
         assert_eq!(enabled(false), "0");
+    }
+
+    /// 回归测试（PR #394 评审）：打开书时若先写 progress 再请求 restore，
+    /// 初始页 0 会覆盖存档。修复后 WebView 先请求 restore，wasm 必须原样回传存档。
+    #[test]
+    fn restore_returns_saved_position_without_overwrite() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let book = "book.txt";
+        // 预设上次读到第 5 页（存档 "0|5"）
+        host::storage::set(&progress_key(book), "0|5").unwrap();
+
+        let mut p = ReaderPlugin;
+        // 修复后 WebView 的第一条消息是 restore，而不是 progress|...|0
+        p.handle("reader", ViewEvent::Message(format!("restore|{book}")), &host.invocation())
+            .unwrap();
+
+        // 回复必须是存档原值 0|5，且存档未被覆盖
+        let replies = host.view_messages();
+        assert_eq!(replies.last().map(|(_, m)| m.as_str()), Some("restore|0|5"));
+        assert_eq!(
+            host.storage().get(&progress_key(book)).map(String::as_str),
+            Some("0|5")
+        );
+    }
+
+    /// 新书没有存档时也要回复 restore|0|0，让 WebView 结束等待并开始保存进度。
+    #[test]
+    fn restore_without_saved_position_replies_zero() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let book = "new-book.txt"; // 无存档
+
+        let mut p = ReaderPlugin;
+        p.handle("reader", ViewEvent::Message(format!("restore|{book}")), &host.invocation())
+            .unwrap();
+
+        let replies = host.view_messages();
+        assert_eq!(replies.last().map(|(_, m)| m.as_str()), Some("restore|0|0"));
     }
 }
