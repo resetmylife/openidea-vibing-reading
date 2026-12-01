@@ -190,6 +190,9 @@ const state = {
   fontIdx: 0,
   saved: new Map(),    // chapter -> last page
   restoring: false,    // 正在等待 wasm 恢复进度：期间不写 progress，避免用初始页覆盖存档
+  applyingRemote: false, // 正在应用其他窗口同步来的进度：期间不写 progress，避免来回覆盖
+  syncTimer: null,     // 跨窗口进度轮询定时器
+  lastLocalNavAt: 0,   // 最近一次本地翻页时间，用于避开在途轮询旧回复的竞态
   bossKey: "Ctrl+3",   // 设置页可配置的老板键组合键
   bossText: "",        // 设置页可配置的伪装文本（%0A 表示换行）
   pageCache: null,     // 虚拟分页缓存 { chapter, w, h, size, line, pages:[html] }
@@ -473,6 +476,7 @@ async function loadBook(file) {
         }
       }, 1000);
     }
+    startSync();   // 启动跨窗口进度轮询（storage 在多个 IDE 进程间共享）
   } catch (e) {
     showError("解析失败：" + (e && e.message || e));
   }
@@ -605,9 +609,25 @@ function goTo(p) {
   $("btnPrev").disabled = state.page === 0;
   $("btnNext").disabled = state.page >= state.pages - 1;
   $("jump").placeholder = (state.page + 1) + "/" + state.pages;
-  // 恢复存档期间不写 progress：首章渲染的 page 0 不可覆盖已保存的位置。
-  // 收到 restore 回复后由 onMessage 清除标志并写入恢复后的正确页。
-  if (state.book && !state.restoring) send("progress|" + state.bookKey + "|" + state.chapter + "|" + state.page + "|" + state.pages);
+  // 恢复存档 / 应用远端同步期间不写 progress：避免用初始页或回写覆盖其他窗口的存档。
+  if (state.book && !state.restoring && !state.applyingRemote) {
+    state.lastLocalNavAt = Date.now();   // 标记本地翻页，短窗口内忽略轮询回复，避免把用户刚翻的页拉回
+    send("progress|" + state.bookKey + "|" + state.chapter + "|" + state.page + "|" + state.pages);
+  }
+}
+
+// 跨窗口进度同步：storage 在多个 IDE 进程间共享，但视图消息不跨进程。
+// 因此每个窗口定时发 restore 读取最新存档，发现别的窗口翻页了就静默跟过去。
+const SYNC_INTERVAL_MS = 2000;
+function startSync() {
+  stopSync();
+  if (!hasBridge()) return;   // 浏览器预览无桥接，不轮询
+  state.syncTimer = setInterval(() => {
+    if (state.book && !state.restoring && !state.applyingRemote) send("restore|" + state.bookKey);
+  }, SYNC_INTERVAL_MS);
+}
+function stopSync() {
+  if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
 }
 
 function nextPage() { if (state.page < state.pages - 1) goTo(state.page + 1); else nextChapter(); }
@@ -646,6 +666,7 @@ function showError(msg) {
   $("overlay").innerHTML = '<div class="msg">⚠ ' + escapeHtml(msg) + "</div>";
 }
 function showWelcome() {
+  stopSync();   // 回到欢迎页：停止跨窗口进度轮询
   $("overlay").style.display = "";
   $("overlay").innerHTML =
     '<div id="welcome">' +
@@ -691,9 +712,24 @@ if (window.openidea && typeof window.openidea.onMessage === "function") {
     if (p[0] === "restore" && state.book && p.length >= 3) {
       const ch = clamp(parseInt(p[1], 10), 0, state.book.chapters.length - 1, 0);
       const pg = Math.max(0, parseInt(p[2], 10) || 0);
-      state.saved.set(ch, pg);
-      state.restoring = false;              // 恢复完成，解除进度写入抑制
-      openChapter(ch);                      // layout(true) 读 saved 跳到恢复页，goTo() 写入正确 progress
+      if (state.restoring) {
+        // 首次恢复（打开书时）：设置位置并解除写入抑制。
+        state.saved.set(ch, pg);
+        state.restoring = false;
+        openChapter(ch);                    // layout(true) 读 saved 跳到恢复页，goTo() 写入正确 progress
+      } else if (ch !== state.chapter || pg !== state.page) {
+        // 用户刚本地翻过页（含在途轮询的旧回复）：短窗口内忽略，避免把刚翻的页拉回。
+        if (Date.now() - (state.lastLocalNavAt || 0) < 600) return;
+        // 轮询发现其他窗口翻页了：静默跟过去，且不回写（避免两窗口互相覆盖）。
+        state.applyingRemote = true;
+        state.saved.set(ch, pg);
+        try {
+          if (ch !== state.chapter) openChapter(ch);  // 跨章：重新分页，layout(true) 读 saved 的 pg
+          else goTo(pg);                              // 同章：直接跳页
+        } finally {
+          state.applyingRemote = false;
+        }
+      }
     } else if (p[0] === "settings" && p.length >= 4) {
       // 字号以 settings-get 的"最终字号"为准（含手动调整），这里只恢复行距/字体
       state.lineHeightIdx = clamp(parseInt(p[2], 10), 0, LINE_HEIGHTS.length - 1, state.lineHeightIdx);
@@ -722,6 +758,7 @@ if (window.openidea && typeof window.openidea.onMessage === "function") {
       } else {
         showWelcome();
       }
+      startSync();   // Alt+1 重新打开阅读窗口后恢复轮询
     }
   });
 }
