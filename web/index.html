@@ -189,6 +189,7 @@ const state = {
   lineHeightIdx: 1,
   fontIdx: 0,
   saved: new Map(),    // chapter -> last page
+  restoring: false,    // 正在等待 wasm 恢复进度：期间不写 progress，避免用初始页覆盖存档
   bossKey: "Ctrl+3",   // 设置页可配置的老板键组合键
   bossText: "",        // 设置页可配置的伪装文本（%0A 表示换行）
   pageCache: null,     // 虚拟分页缓存 { chapter, w, h, size, line, pages:[html] }
@@ -454,10 +455,24 @@ async function loadBook(file) {
     ["btnPrev", "btnNext", "btnPrevCh", "btnNextCh", "btnToc", "jump", "chapterSel"].forEach(id => {
       const el = $(id); if (el) el.disabled = false;
     });
+    // 关键：先从 wasm 请求恢复存档，再渲染首章。
+    // restoring 标志让 goTo() 在恢复完成前不写 progress——否则 openChapter(0)
+    // 会先发出 progress|...|0 覆盖掉存档，随后的 restore 只能读到 0（进度丢失）。
+    state.restoring = hasBridge();
+    send("restore|" + state.bookKey);   // 请求恢复上次阅读位置（异步回复）
     openChapter(0);
     hideOverlay();                                       // 关键：解析完成后必须隐藏遮罩
     send("toggle-on");                                   // 标记阅读器处于打开状态（供 Alt+1 翻转）
-    send("restore|" + state.bookKey);   // 请求恢复上次阅读位置
+    // 兜底：若 wasm 未回复 restore（桥接异常/宿主未加载），1 秒后解除抑制，
+    // 避免进度从此不再保存。正常情况 restore 回复会先清除标志。
+    if (state.restoring) {
+      setTimeout(() => {
+        if (state.restoring) {
+          state.restoring = false;
+          if (state.book) send("progress|" + state.bookKey + "|" + state.chapter + "|" + state.page + "|" + state.pages);
+        }
+      }, 1000);
+    }
   } catch (e) {
     showError("解析失败：" + (e && e.message || e));
   }
@@ -590,7 +605,9 @@ function goTo(p) {
   $("btnPrev").disabled = state.page === 0;
   $("btnNext").disabled = state.page >= state.pages - 1;
   $("jump").placeholder = (state.page + 1) + "/" + state.pages;
-  if (state.book) send("progress|" + state.bookKey + "|" + state.chapter + "|" + state.page + "|" + state.pages);
+  // 恢复存档期间不写 progress：首章渲染的 page 0 不可覆盖已保存的位置。
+  // 收到 restore 回复后由 onMessage 清除标志并写入恢复后的正确页。
+  if (state.book && !state.restoring) send("progress|" + state.bookKey + "|" + state.chapter + "|" + state.page + "|" + state.pages);
 }
 
 function nextPage() { if (state.page < state.pages - 1) goTo(state.page + 1); else nextChapter(); }
@@ -675,7 +692,8 @@ if (window.openidea && typeof window.openidea.onMessage === "function") {
       const ch = clamp(parseInt(p[1], 10), 0, state.book.chapters.length - 1, 0);
       const pg = Math.max(0, parseInt(p[2], 10) || 0);
       state.saved.set(ch, pg);
-      openChapter(ch);                      // layout(true) 会读取 saved 并跳到该页
+      state.restoring = false;              // 恢复完成，解除进度写入抑制
+      openChapter(ch);                      // layout(true) 读 saved 跳到恢复页，goTo() 写入正确 progress
     } else if (p[0] === "settings" && p.length >= 4) {
       // 字号以 settings-get 的"最终字号"为准（含手动调整），这里只恢复行距/字体
       state.lineHeightIdx = clamp(parseInt(p[2], 10), 0, LINE_HEIGHTS.length - 1, state.lineHeightIdx);
