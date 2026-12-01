@@ -1,10 +1,10 @@
 id = "coder.vibing-reading"
 name = "vibing read"
-version = "0.7.2"
+version = "0.7.3"
 description = "一个简单好用的摸鱼小说阅读器，直接住在 OpenIDEA 里。支持 TXT / EPUB、手动翻页、章节目录、排版调节、自动续读与老板键，打开本地小说即可边写代码边摸鱼。"
 authors = ["coder"]
 license = "MIT"
-change-notes = "0.7.2 — 阅读进度实时同步：多个 OpenIDEA 窗口打开同一本书时会自动跟随翻页，进度不再各存各的。0.7.1：中文简介、发行说明与插件图标。功能：TXT/EPUB 阅读、手动翻页、章节目录、排版调节、自动续读、老板键。"
+change-notes = "0.7.3 — 多窗口自动打开同一本书：在任意窗口导入图书后，其他窗口会自动加载这本书并续上阅读进度，无需重复选文件。0.7.2：多窗口阅读进度实时同步。0.7.1：中文简介、发行说明与插件图标。功能：TXT/EPUB 阅读、手动翻页、章节目录、排版调节、自动续读、老板键。"
 categories = ["tools"]
 engines.openidea = "^1.16"
 wasm = "dist/plugin.wasm"
