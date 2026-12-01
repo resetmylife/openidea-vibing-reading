@@ -196,6 +196,9 @@ const state = {
   bossKey: "Ctrl+3",   // 设置页可配置的老板键组合键
   bossText: "",        // 设置页可配置的伪装文本（%0A 表示换行）
   pageCache: null,     // 虚拟分页缓存 { chapter, w, h, size, line, pages:[html] }
+  rawBytes: null,      // 当前书的原始字节（Uint8Array），用于跨窗口共享
+  sharing: false,      // 正在把当前书写入共享 storage：期间不响应远端加载
+  sharedKey: "",       // 本窗口最后一次写入/加载的共享书 key，避免重复广播
 };
 
 // 解析组合键字符串（如 "Ctrl+3"、"Meta+Shift+L"）为匹配器
@@ -235,6 +238,23 @@ const clamp = (v, lo, hi, fallback) =>
 const hasBridge = () => !!(window.openidea && typeof window.openidea.postMessage === "function");
 function send(msg) { if (hasBridge()) window.openidea.postMessage(msg); }
 const bookKey = name => (name || "book").replace(/\|/g, "_");
+
+// ---- base64 编解码（Uint8Array ↔ base64 字符串），用于把书内容存进共享 storage ----
+// 分块处理避免大数组一次性 spread 造成栈溢出。
+function bytesToBase64(bytes) {
+  const CHUNK = 0x8000;                       // 32KB 一块
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 // ============================ file input ============================
 async function readEditorFile() {
@@ -451,6 +471,7 @@ async function loadBook(file) {
     await nextFrame();
     state.book = book;
     state.bookKey = bookKey(file.name);
+    state.rawBytes = file.bytes || null;     // 保留原始字节，供跨窗口共享
     state.saved.clear();
     openidea_setTitle(book.title);
     buildChapterUI();
@@ -476,7 +497,8 @@ async function loadBook(file) {
         }
       }, 1000);
     }
-    startSync();   // 启动跨窗口进度轮询（storage 在多个 IDE 进程间共享）
+    startSync();          // 启动跨窗口进度轮询（storage 在多个 IDE 进程间共享）
+    shareCurrentBook();   // 把当前书写入共享 storage，供其他窗口自动加载
   } catch (e) {
     showError("解析失败：" + (e && e.message || e));
   }
@@ -616,6 +638,62 @@ function goTo(p) {
   }
 }
 
+// ---- 当前书籍跨窗口共享 ----
+// 书内容按 base64 分块写入共享 storage（用户级目录，跨 IDE 进程可见）。
+// 页面→wasm 每块约 4MB（base64），wasm→页面回复受 8MB 消息上限约束，故块大小取 4MB 原始。
+const SHARE_CHUNK = 4 * 1024 * 1024;
+let pulling = null;   // 正在从共享 storage 拉取的书 { key, chunks, name, kind, parts:[], got }
+
+async function shareCurrentBook() {
+  if (!hasBridge() || !state.book || !state.rawBytes) return;
+  const key = state.bookKey;
+  if (state.sharedKey === key) return;          // 已写入同一本书，避免窗口间来回重复广播
+  state.sharedKey = key;
+  state.sharing = true;
+  try {
+    const bytes = state.rawBytes;
+    const chunks = Math.max(1, Math.ceil(bytes.length / SHARE_CHUNK));
+    const name = (state.book.title || "book").replace(/\|/g, "%7C");
+    const kind = state.book.kind || "txt";
+    send("book-put-meta|" + key + "|" + chunks + "|" + name + "|" + kind);
+    for (let i = 0; i < chunks; i++) {
+      const part = bytes.subarray(i * SHARE_CHUNK, (i + 1) * SHARE_CHUNK);
+      send("book-put-chunk|" + key + "|" + i + "|" + bytesToBase64(part));
+      if (chunks > 1) await nextFrame();        // 让出事件循环，避免长任务卡 UI
+    }
+    send("book-put-done|" + key);
+  } finally {
+    state.sharing = false;
+  }
+}
+
+function requestSharedBook() {
+  if (hasBridge() && !state.sharing && !pulling) send("book-current");
+}
+
+function pullSharedBook(key) {
+  if (pulling || !key) return;
+  pulling = { key, chunks: 0, name: "", kind: "txt", parts: [], got: 0 };
+  send("book-get-meta|" + key);
+}
+
+function finishPull() {
+  if (!pulling || pulling.got < pulling.chunks) return;
+  const p = pulling;
+  pulling = null;
+  try {
+    const total = p.parts.reduce((n, s) => n + s.length, 0);
+    const bin = new Uint8Array(total);
+    let off = 0;
+    for (const s of p.parts) { const b = base64ToBytes(s); bin.set(b, off); off += b.length; }
+    state.sharedKey = p.key;                    // 标记：加载的书即共享书，loadBook 不必再写回
+    showLoading("正在打开共享书籍…");
+    loadBook({ name: p.name.replace(/%7C/g, "|"), bytes: bin });
+  } catch (e) {
+    showWelcome();
+  }
+}
+
 // 跨窗口进度同步：storage 在多个 IDE 进程间共享，但视图消息不跨进程。
 // 因此每个窗口定时发 restore 读取最新存档，发现别的窗口翻页了就静默跟过去。
 const SYNC_INTERVAL_MS = 2000;
@@ -623,7 +701,13 @@ function startSync() {
   stopSync();
   if (!hasBridge()) return;   // 浏览器预览无桥接，不轮询
   state.syncTimer = setInterval(() => {
-    if (state.book && !state.restoring && !state.applyingRemote) send("restore|" + state.bookKey);
+    if (state.book) {
+      // 有书：同步阅读进度
+      if (!state.restoring && !state.applyingRemote) send("restore|" + state.bookKey);
+    } else {
+      // 无书（欢迎页）：检查其他窗口是否打开了共享书，实现自动加载
+      requestSharedBook();
+    }
   }, SYNC_INTERVAL_MS);
 }
 function stopSync() {
@@ -666,7 +750,7 @@ function showError(msg) {
   $("overlay").innerHTML = '<div class="msg">⚠ ' + escapeHtml(msg) + "</div>";
 }
 function showWelcome() {
-  stopSync();   // 回到欢迎页：停止跨窗口进度轮询
+  startSync();  // 欢迎页保持轮询：用于发现其他窗口打开共享书后自动加载
   $("overlay").style.display = "";
   $("overlay").innerHTML =
     '<div id="welcome">' +
@@ -729,6 +813,28 @@ if (window.openidea && typeof window.openidea.onMessage === "function") {
         } finally {
           state.applyingRemote = false;
         }
+      }
+    } else if (p[0] === "book-current") {
+      // 发现其他窗口打开的共享书：当前无书时自动拉取加载
+      const key = p[1] || "";
+      if (key && !state.book && key !== state.sharedKey) pullSharedBook(key);
+    } else if (p[0] === "book-meta" && pulling) {
+      // 元信息：chunks|name|kind
+      const chunks = clamp(parseInt(p[1], 10), 0, 2000, 0);
+      if (chunks > 0) {
+        pulling.chunks = chunks;
+        pulling.name = p[2] || "book";
+        pulling.kind = p[3] || "txt";
+        pulling.parts = new Array(chunks);
+        for (let i = 0; i < chunks; i++) send("book-get-chunk|" + pulling.key + "|" + i);
+      } else { pulling = null; }
+    } else if (p[0] === "book-chunk" && pulling) {
+      // wasm 回复带索引，按索引回填，避免乱序
+      const idx = clamp(parseInt(p[1], 10), 0, pulling.chunks - 1, -1);
+      if (idx >= 0 && pulling.parts[idx] === undefined) {
+        pulling.parts[idx] = p[2] || "";
+        pulling.got++;
+        if (pulling.got >= pulling.chunks) finishPull();
       }
     } else if (p[0] === "settings" && p.length >= 4) {
       // 字号以 settings-get 的"最终字号"为准（含手动调整），这里只恢复行距/字体
@@ -829,7 +935,9 @@ window.addEventListener("resize", () => {
     if (file) {
       await loadBook(file);
     } else {
+      // 工具窗口无关联文档：显示欢迎页，并立即检查其他窗口是否已有共享书
       showWelcome();
+      requestSharedBook();
     }
   } catch (e) {
     showWelcome();

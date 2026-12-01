@@ -12,6 +12,13 @@ const VIEWS: [&str; 3] = ["reader", "ebook-txt", "ebook-epub"];
 const K_BOSS: &str = "reader.boss.hidden";
 const K_SETTINGS: &str = "reader.settings";
 const K_TOGGLE: &str = "reader.open.visible";
+/// 当前共享书籍的元信息：`<bookKey>|<safeName>|<numChunks>`，跨窗口共享。
+const K_BOOK_META: &str = "reader.book.meta";
+
+/// 一本书的某个数据块（base64 文本）的存储键。
+fn book_chunk_key(book: &str, idx: &str) -> String {
+    format!("reader.book.{book}.{idx}")
+}
 
 /// 读取设置页里用户配置的老板键组合键；缺省回退到 Ctrl+3。
 /// host::setting_string 返回的是去掉引号的 JSON 字符串。
@@ -143,6 +150,47 @@ impl Views for ReaderPlugin {
                     &format!("{chapter}|{page}"),
                 )?;
             }
+            // ── 当前书籍跨窗口共享 ──────────────────────────────────────────
+            // 书内容按 base64 分块存进共享 storage（用户级目录，跨 IDE 进程可见）。
+            // 每本书的内容以 book key 区分；写新书前先删除该书旧的分块，避免残留。
+
+            // book-put-meta|<book>|<num-chunks>|<name>|<kind>
+            // 标记开始写一本共享书：先清掉这本书的旧分块，再写元信息。
+            // name 中的 | 由页面转义为 %7C，kind 为 txt / epub。
+            ["book-put-meta", book, chunks, name, kind] => {
+                for k in host::storage::keys(&format!("reader.book.{book}."))? {
+                    let _ = host::storage::delete(&k);
+                }
+                host::storage::set(
+                    &format!("reader.book.{book}.meta"),
+                    &format!("{chunks}|{name}|{kind}"),
+                )?;
+            }
+            // book-put-chunk|<book>|<idx>|<base64>
+            ["book-put-chunk", book, idx, data] => {
+                host::storage::set(&book_chunk_key(book, idx), data)?;
+            }
+            // book-put-done|<book>
+            // 全部块写完后登记为"当前书"，供新窗口发现与加载。
+            ["book-put-done", book] => {
+                host::storage::set(K_BOOK_META, book)?;
+            }
+            // book-current → 回复 book-current|<book>，无共享书则回 book-current|
+            ["book-current"] => {
+                let book = host::storage::get(K_BOOK_META)?.unwrap_or_default();
+                let _ = host::post_view_message(view, &format!("book-current|{book}"));
+            }
+            // book-get-meta|<book> → 回复 book-meta|<chunks>|<name>|<kind>
+            ["book-get-meta", book] => {
+                let meta = host::storage::get(&format!("reader.book.{book}.meta"))?
+                    .unwrap_or_else(|| "0||txt".into());
+                let _ = host::post_view_message(view, &format!("book-meta|{meta}"));
+            }
+            // book-get-chunk|<book>|<idx> → 回复 book-chunk|<idx>|<base64>
+            ["book-get-chunk", book, idx] => {
+                let data = host::storage::get(&book_chunk_key(book, idx))?.unwrap_or_default();
+                let _ = host::post_view_message(view, &format!("book-chunk|{idx}|{data}"));
+            }
             // restore|<book> → 回复 restore|<chapter>|<page>
             // 无存档时也回复 restore|0|0，让 WebView 结束"等待恢复"状态并开始保存进度。
             ["restore", book] => {
@@ -243,5 +291,60 @@ mod tests {
 
         let replies = host.view_messages();
         assert_eq!(replies.last().map(|(_, m)| m.as_str()), Some("restore|0|0"));
+    }
+
+    /// 当前书写入后应可被其他窗口发现：book-current 回传 book key，
+    /// book-get-meta / book-get-chunk 回传元信息与分块内容。
+    #[test]
+    fn current_book_is_discoverable_and_chunks_round_trip() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let mut p = ReaderPlugin;
+
+        // 模拟一个窗口写入共享书：元信息 + 两个分块 + 登记为当前书
+        p.handle("reader", ViewEvent::Message("book-put-meta|novel.txt|2|novel.txt|txt".into()), &host.invocation()).unwrap();
+        p.handle("reader", ViewEvent::Message("book-put-chunk|novel.txt|0|QUJD".into()), &host.invocation()).unwrap();
+        p.handle("reader", ViewEvent::Message("book-put-chunk|novel.txt|1|REVG".into()), &host.invocation()).unwrap();
+        p.handle("reader", ViewEvent::Message("book-put-done|novel.txt".into()), &host.invocation()).unwrap();
+
+        // 另一个窗口发现当前书
+        p.handle("reader", ViewEvent::Message("book-current".into()), &host.invocation()).unwrap();
+        assert_eq!(host.view_messages().last().map(|(_, m)| m.as_str()), Some("book-current|novel.txt"));
+
+        // 读取元信息与分块
+        p.handle("reader", ViewEvent::Message("book-get-meta|novel.txt".into()), &host.invocation()).unwrap();
+        assert_eq!(host.view_messages().last().map(|(_, m)| m.as_str()), Some("book-meta|2|novel.txt|txt"));
+        p.handle("reader", ViewEvent::Message("book-get-chunk|novel.txt|1".into()), &host.invocation()).unwrap();
+        assert_eq!(host.view_messages().last().map(|(_, m)| m.as_str()), Some("book-chunk|1|REVG"));
+    }
+
+    /// 重新写同一本书时应清掉旧分块，避免残留块累积占用 64MB 配额。
+    #[test]
+    fn rewriting_book_clears_stale_chunks() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let mut p = ReaderPlugin;
+
+        // 第一版有 3 个块
+        p.handle("reader", ViewEvent::Message("book-put-meta|novel.txt|3|n|txt".into()), &host.invocation()).unwrap();
+        p.handle("reader", ViewEvent::Message("book-put-chunk|novel.txt|0|A".into()), &host.invocation()).unwrap();
+        p.handle("reader", ViewEvent::Message("book-put-chunk|novel.txt|1|B".into()), &host.invocation()).unwrap();
+        p.handle("reader", ViewEvent::Message("book-put-chunk|novel.txt|2|C".into()), &host.invocation()).unwrap();
+        assert!(host.storage().get("reader.book.novel.txt.2").is_some());
+
+        // 第二版只有 1 个块：book-put-meta 应清掉旧的 0/1/2
+        p.handle("reader", ViewEvent::Message("book-put-meta|novel.txt|1|n|txt".into()), &host.invocation()).unwrap();
+        assert!(host.storage().get("reader.book.novel.txt.0").is_none());
+        assert!(host.storage().get("reader.book.novel.txt.2").is_none());
+    }
+
+    /// 尚无共享书时 book-current 回空串，页面据此保留欢迎页。
+    #[test]
+    fn book_current_is_empty_without_shared_book() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let mut p = ReaderPlugin;
+        p.handle("reader", ViewEvent::Message("book-current".into()), &host.invocation()).unwrap();
+        assert_eq!(host.view_messages().last().map(|(_, m)| m.as_str()), Some("book-current|"));
     }
 }
