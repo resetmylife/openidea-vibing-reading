@@ -449,7 +449,9 @@ const nextFrame = () => new Promise(r => {
 
 async function loadBook(file) {
   const lower = (file.name || "").toLowerCase();
-  const isEpub = lower.endsWith(".epub");
+  // 类型优先用显式传入的 kind（跨窗口共享书场景）：共享时的 name 是显示标题
+  // （EPUB 取 OPF 名），不带 .epub 后缀，靠扩展名判断会把 EPUB 误判成 TXT。
+  const isEpub = file.kind ? file.kind === "epub" : lower.endsWith(".epub");
   if (!isEpub && file.bytes && file.bytes.length > MAX_TXT_BYTES) {
     showError("TXT 文件超过 20MB（当前 " + (file.bytes.length / 1024 / 1024).toFixed(1) +
               "MB），请拆分后再打开。");
@@ -470,7 +472,9 @@ async function loadBook(file) {
     showLoading("正在分页…");
     await nextFrame();
     state.book = book;
-    state.bookKey = bookKey(file.name);
+    // 持久 key 优先用显式传入的原始 bookKey（跨窗口共享书场景），保证进度
+    // 读写的 key 与原窗口一致；否则按文件名生成。显示标题与持久 key 解耦。
+    state.bookKey = file.key ? bookKey(file.key) : bookKey(file.name);
     state.rawBytes = file.bytes || null;     // 保留原始字节，供跨窗口共享
     state.saved.clear();
     openidea_setTitle(book.title);
@@ -682,13 +686,19 @@ function finishPull() {
   const p = pulling;
   pulling = null;
   try {
-    const total = p.parts.reduce((n, s) => n + s.length, 0);
+    // 先解码再按"解码后的字节数"精确分配 buffer。base64 字符串长度约为字节数
+    // 的 4/3，若直接按 s.length 分配会在尾部留下 NUL，并把 16MiB 的书撑到
+    // 22MiB 而触发 20MiB 上限。
+    const decoded = p.parts.map(s => base64ToBytes(s));
+    const total = decoded.reduce((n, b) => n + b.length, 0);
     const bin = new Uint8Array(total);
     let off = 0;
-    for (const s of p.parts) { const b = base64ToBytes(s); bin.set(b, off); off += b.length; }
+    for (const b of decoded) { bin.set(b, off); off += b.length; }
     state.sharedKey = p.key;                    // 标记：加载的书即共享书，loadBook 不必再写回
     showLoading("正在打开共享书籍…");
-    loadBook({ name: p.name.replace(/%7C/g, "|"), bytes: bin });
+    // 传入原始 key 与 kind：显示标题不含 .epub 后缀且与原文件名不同，仅靠它
+    // 判断类型会把 EPUB 当 TXT，并用错误的 key 恢复进度。
+    loadBook({ name: p.name.replace(/%7C/g, "|"), bytes: bin, key: p.key, kind: p.kind });
   } catch (e) {
     showWelcome();
   }
