@@ -199,6 +199,7 @@ const state = {
   rawBytes: null,      // 当前书的原始字节（Uint8Array），用于跨窗口共享
   sharing: false,      // 正在把当前书写入共享 storage：期间不响应远端加载
   sharedKey: "",       // 本窗口最后一次写入/加载的共享书 key，避免重复广播
+  firstRenderPending: false,  // 已解析完但还没渲染：等 restore 回复到位再画第一页
 };
 
 // 解析组合键字符串（如 "Ctrl+3"、"Meta+Shift+L"）为匹配器
@@ -448,6 +449,7 @@ const nextFrame = () => new Promise(r => {
 });
 
 async function loadBook(file) {
+  bootAwaitBook = false;                                 // 已经开始加载，启动等待结束
   const lower = (file.name || "").toLowerCase();
   // 类型优先用显式传入的 kind（跨窗口共享书场景）：共享时的 name 是显示标题
   // （EPUB 取 OPF 名），不带 .epub 后缀，靠扩展名判断会把 EPUB 误判成 TXT。
@@ -477,35 +479,50 @@ async function loadBook(file) {
     state.bookKey = file.key ? bookKey(file.key) : bookKey(file.name);
     state.rawBytes = file.bytes || null;     // 保留原始字节，供跨窗口共享
     state.saved.clear();
+    state.pageCache = null;                  // 换书：丢弃上一本书的分页缓存
+    state.lastLocalNavAt = 0;                // 换书：清掉翻页竞态标记，避免误忽略新书的恢复回复
     openidea_setTitle(book.title);
     buildChapterUI();
     // 从欢迎页导入时，重新启用被禁用的翻页/章节控件
     ["btnPrev", "btnNext", "btnPrevCh", "btnNextCh", "btnToc", "jump", "chapterSel"].forEach(id => {
       const el = $(id); if (el) el.disabled = false;
     });
-    // 关键：先从 wasm 请求恢复存档，再渲染首章。
-    // restoring 标志让 goTo() 在恢复完成前不写 progress——否则 openChapter(0)
-    // 会先发出 progress|...|0 覆盖掉存档，随后的 restore 只能读到 0（进度丢失）。
+    // 关键：先从 wasm 请求恢复存档，等回复到位后再渲染第一页。
+    // 以前是"先画第 1 页，收到 restore 再跳"——打开项目时能看到明显的
+    // 先停在第一页、过一会儿才跳到存档页（观感就是"有延时、页面在跳"）。
+    // restoring 同时让 goTo() 在恢复完成前不写 progress，避免覆盖存档。
+    state.chapter = 0;
     state.restoring = hasBridge();
-    send("restore|" + state.bookKey);   // 请求恢复上次阅读位置（异步回复）
-    openChapter(0);
-    hideOverlay();                                       // 关键：解析完成后必须隐藏遮罩
-    send("toggle-on");                                   // 标记阅读器处于打开状态（供 Alt+1 翻转）
-    // 兜底：若 wasm 未回复 restore（桥接异常/宿主未加载），1 秒后解除抑制，
-    // 避免进度从此不再保存。正常情况 restore 回复会先清除标志。
+    state.firstRenderPending = true;
     if (state.restoring) {
+      send("restore|" + state.bookKey);   // 请求恢复上次阅读位置（异步回复）
+      // 兜底：桥接异常/宿主不回复时也要显示正文，避免一直停在 loading。
+      // 此时仍保持写入抑制，宁可这次不存进度，也不要用第 1 页覆盖掉存档。
       setTimeout(() => {
-        if (state.restoring) {
-          state.restoring = false;
-          if (state.book) send("progress|" + state.bookKey + "|" + state.chapter + "|" + state.page + "|" + state.pages);
+        if (state.firstRenderPending) {
+          showLoading("正在打开…");
+          finishInitialLoad(0);
         }
-      }, 1000);
+      }, 1500);
+    } else {
+      finishInitialLoad(0);
     }
-    startSync();          // 启动跨窗口进度轮询（storage 在多个 IDE 进程间共享）
-    shareCurrentBook();   // 把当前书写入共享 storage，供其他窗口自动加载
   } catch (e) {
     showError("解析失败：" + (e && e.message || e));
   }
+}
+
+// 首次渲染：把"渲染第一页 + 收尾"集中到一处，由 restore 回复或兜底定时器触发。
+// 拿到恢复位置后一次性渲染到位，中间不再出现第 1 页的闪跳。
+function finishInitialLoad(ch) {
+  if (!state.firstRenderPending) return;
+  state.firstRenderPending = false;
+  openChapter(ch);        // 此时 restoring 仍为 true → goTo() 不回写 progress
+  state.restoring = false;
+  hideOverlay();          // 关键：解析/恢复完成后必须隐藏遮罩
+  send("toggle-on");      // 标记阅读器处于打开状态（供 Alt+1 翻转）
+  startSync();            // 启动跨窗口进度轮询（storage 在多个 IDE 进程间共享）
+  shareCurrentBook();     // 把当前书写入共享 storage，供其他窗口自动加载
 }
 
 // ============================ chapter & pagination ============================
@@ -573,7 +590,9 @@ function virtualPaginate() {
   const w = viewport.clientWidth, h = viewport.clientHeight;
   const size = state.fontSize, ln = LINE_HEIGHTS[state.lineHeightIdx];
   const c = state.pageCache;
-  if (c && c.chapter === state.chapter && c.w === w && c.h === h && c.size === size && c.line === ln) {
+  // 缓存键必须带书身份：换书后章节号/视口/字号可能完全一致，
+  // 仅按章节号判断会复用上一本书的分页结果，页数与内容都会串。
+  if (c && c.book === state.bookKey && c.chapter === state.chapter && c.w === w && c.h === h && c.size === size && c.line === ln) {
     return c;
   }
   const padding = 42;
@@ -596,7 +615,7 @@ function virtualPaginate() {
   if (start < items.length) bounds.push([start, items.length]);
   if (!bounds.length) bounds.push([0, 0]);
 
-  state.pageCache = { chapter: state.chapter, w, h, size, line: ln, kind, items, bounds };
+  state.pageCache = { book: state.bookKey, chapter: state.chapter, w, h, size, line: ln, kind, items, bounds };
   return state.pageCache;
 }
 
@@ -647,6 +666,7 @@ function goTo(p) {
 // 页面→wasm 每块约 4MB（base64），wasm→页面回复受 8MB 消息上限约束，故块大小取 4MB 原始。
 const SHARE_CHUNK = 4 * 1024 * 1024;
 let pulling = null;   // 正在从共享 storage 拉取的书 { key, chunks, name, kind, parts:[], got }
+let bootAwaitBook = false;   // 启动时正在等"其他窗口打开的书"：决定是否回落欢迎页
 
 async function shareCurrentBook() {
   if (!hasBridge() || !state.book || !state.rawBytes) return;
@@ -724,10 +744,13 @@ function stopSync() {
   if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
 }
 
-function nextPage() { if (state.page < state.pages - 1) goTo(state.page + 1); else nextChapter(); }
-function prevPage() { if (state.page > 0) goTo(state.page - 1); else prevChapter(); }
-function nextChapter() { if (state.chapter < state.book.chapters.length - 1) { openChapter(state.chapter + 1); } }
-function prevChapter() { if (state.chapter > 0) openChapter(state.chapter - 1); }
+// 兜底渲染（没等到 restore 回复）时写入仍被抑制：用户主动翻页说明他要从当前
+// 位置继续读，此刻解除抑制，恢复正常保存进度。
+function releaseRestoring() { if (state.restoring) state.restoring = false; }
+function nextPage() { releaseRestoring(); if (state.page < state.pages - 1) goTo(state.page + 1); else nextChapter(); }
+function prevPage() { releaseRestoring(); if (state.page > 0) goTo(state.page - 1); else prevChapter(); }
+function nextChapter() { releaseRestoring(); if (state.chapter < state.book.chapters.length - 1) { openChapter(state.chapter + 1); } }
+function prevChapter() { releaseRestoring(); if (state.chapter > 0) openChapter(state.chapter - 1); }
 
 // ============================ settings ============================
 function applySettings() {
@@ -786,7 +809,7 @@ $("btnPrev").onclick = prevPage;
 $("btnNext").onclick = nextPage;
 $("btnPrevCh").onclick = prevChapter;
 $("btnNextCh").onclick = nextChapter;
-$("chapterSel").onchange = e => openChapter(+e.target.value);
+$("chapterSel").onchange = e => { releaseRestoring(); openChapter(+e.target.value); };
 $("btnToc").onclick = () => toggleToc(!$("toc").classList.contains("open"));
 $("tocMask").onclick = () => toggleToc(false);
 $("btnOpen").onclick = openByDialog;
@@ -803,14 +826,21 @@ if (window.openidea && typeof window.openidea.onMessage === "function") {
   window.openidea.onMessage(msg => {
     if (typeof msg !== "string") return;
     const p = msg.split("|");
-    if (p[0] === "restore" && state.book && p.length >= 3) {
-      const ch = clamp(parseInt(p[1], 10), 0, state.book.chapters.length - 1, 0);
-      const pg = Math.max(0, parseInt(p[2], 10) || 0);
+    if (p[0] === "restore" && state.book && p.length >= 4) {
+      // 回复自带 book key：换书后仍在途的旧书回复必须丢弃，否则旧书的章节/
+      // 页码会被当成新书的恢复位置，页码就在两者之间来回跳。
+      if (p[1] !== state.bookKey) return;
+      const ch = clamp(parseInt(p[2], 10), 0, state.book.chapters.length - 1, 0);
+      const pg = Math.max(0, parseInt(p[3], 10) || 0);
       if (state.restoring) {
-        // 首次恢复（打开书时）：设置位置并解除写入抑制。
+        // 首次恢复（打开书时）：设置位置并渲染到该页，中间不经过第 1 页。
         state.saved.set(ch, pg);
-        state.restoring = false;
-        openChapter(ch);                    // layout(true) 读 saved 跳到恢复页，goTo() 写入正确 progress
+        if (state.firstRenderPending) {
+          finishInitialLoad(ch);
+        } else {
+          state.restoring = false;
+          openChapter(ch);                    // layout(true) 读 saved 跳到恢复页，goTo() 写入正确 progress
+        }
       } else if (ch !== state.chapter || pg !== state.page) {
         // 用户刚本地翻过页（含在途轮询的旧回复）：短窗口内忽略，避免把刚翻的页拉回。
         if (Date.now() - (state.lastLocalNavAt || 0) < 600) return;
@@ -828,6 +858,11 @@ if (window.openidea && typeof window.openidea.onMessage === "function") {
       // 发现其他窗口打开的共享书：当前无书时自动拉取加载
       const key = p[1] || "";
       if (key && !state.book && key !== state.sharedKey) pullSharedBook(key);
+      else if (!key && bootAwaitBook) {
+        // 没有共享书：立刻回落欢迎页，不必等到兜底超时
+        bootAwaitBook = false;
+        showWelcome();
+      }
     } else if (p[0] === "book-meta" && pulling) {
       // 元信息：chunks|name|kind
       const chunks = clamp(parseInt(p[1], 10), 0, 2000, 0);
@@ -881,7 +916,7 @@ if (window.openidea && typeof window.openidea.onMessage === "function") {
 $("jump").addEventListener("keydown", e => {
   if (e.key === "Enter") {
     const v = parseInt($("jump").value, 10);
-    if (v >= 1) goTo(v - 1);
+    if (v >= 1) { releaseRestoring(); goTo(v - 1); }
     $("jump").value = ""; $("jump").blur();
   }
   e.stopPropagation();
@@ -944,10 +979,18 @@ window.addEventListener("resize", () => {
     }
     if (file) {
       await loadBook(file);
-    } else {
-      // 工具窗口无关联文档：显示欢迎页，并立即检查其他窗口是否已有共享书
-      showWelcome();
+    } else if (hasBridge()) {
+      // 工具窗口无关联文档：先问一下有没有"其他窗口打开的书"，避免启动时
+      // 先闪一下欢迎页、随后又被自动加载的书替换（观感是界面在跳）。
+      bootAwaitBook = true;
+      showLoading("正在恢复上次阅读…");
       requestSharedBook();
+      // 兜底：宿主没回复（或回复丢了）时回落欢迎页，别一直停在 loading
+      setTimeout(() => {
+        if (bootAwaitBook) { bootAwaitBook = false; showWelcome(); }
+      }, 1200);
+    } else {
+      showWelcome();
     }
   } catch (e) {
     showWelcome();
