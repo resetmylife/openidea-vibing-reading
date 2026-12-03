@@ -247,6 +247,15 @@ for (const c of cases) {
   assert.strictEqual(overlay.style.display, "none", "恢复完成后应隐藏遮罩");
   assert(pages.innerHTML.length > 0, "恢复完成后应渲染出正文");
   assert(!sent.some(x => x.startsWith("progress|")), "首屏渲染不得回写 progress");
+
+  // 连通 Rust 回复与页面处理：Rust 侧 restore_reply_carries_the_requested_book_key
+  // 保证回复格式为 restore|<book>|<chapter>|<page>；页面按第 2 段过滤。
+  // 旧格式（无 book key，restore|0|5）必须被整条忽略，不得当成本书存档。
+  const pageBefore = vm.runInContext("state.page", sandbox);
+  onMessage("restore|0|5");
+  assert.strictEqual(vm.runInContext("state.page", sandbox), pageBefore, "旧格式回复（无 book key）必须被忽略");
+  assert.strictEqual(vm.runInContext("state.restoring", sandbox), false, "旧格式回复不得重新进入恢复等待");
+  console.log("PASS: 页面只接受 restore|<book>|<ch>|<pg> 格式（与 Rust 回复一致）");
   console.log("PASS: 打开书先等 restore，再直接渲染到存档页（不再先闪第 1 页）");
 
   // --- 6) 启动时没有共享书 → 立即回落欢迎页，不干等兜底超时 ---

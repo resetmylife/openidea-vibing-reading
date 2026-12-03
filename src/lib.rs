@@ -191,12 +191,14 @@ impl Views for ReaderPlugin {
                 let data = host::storage::get(&book_chunk_key(book, idx))?.unwrap_or_default();
                 let _ = host::post_view_message(view, &format!("book-chunk|{idx}|{data}"));
             }
-            // restore|<book> → 回复 restore|<chapter>|<page>
-            // 无存档时也回复 restore|0|0，让 WebView 结束"等待恢复"状态并开始保存进度。
+            // restore|<book> → 回复 restore|<book>|<chapter>|<page>
+            // 必须回传 book key：换书后仍在途的旧书回复否则会被当成新书的存档，
+            // 导致页码在旧位置与新位置之间来回跳（WebView 侧按 key 丢弃不匹配的回复）。
+            // 无存档时也回复 0|0，让 WebView 结束"等待恢复"状态并开始保存进度。
             ["restore", book] => {
                 let value = host::storage::get(&progress_key(book))?
                     .unwrap_or_else(|| "0|0".into());
-                let _ = host::post_view_message(view, &format!("restore|{value}"));
+                let _ = host::post_view_message(view, &format!("restore|{book}|{value}"));
             }
             // settings|<size>|<line-height index>|<font index>
             ["settings", size, line, font] => {
@@ -269,9 +271,12 @@ mod tests {
         p.handle("reader", ViewEvent::Message(format!("restore|{book}")), &host.invocation())
             .unwrap();
 
-        // 回复必须是存档原值 0|5，且存档未被覆盖
+        // 回复必须是存档原值 0|5（并带上 book key），且存档未被覆盖
         let replies = host.view_messages();
-        assert_eq!(replies.last().map(|(_, m)| m.as_str()), Some("restore|0|5"));
+        assert_eq!(
+            replies.last().map(|(_, m)| m.as_str()),
+            Some("restore|book.txt|0|5")
+        );
         assert_eq!(
             host.storage().get(&progress_key(book)).map(String::as_str),
             Some("0|5")
@@ -290,7 +295,36 @@ mod tests {
             .unwrap();
 
         let replies = host.view_messages();
-        assert_eq!(replies.last().map(|(_, m)| m.as_str()), Some("restore|0|0"));
+        assert_eq!(
+            replies.last().map(|(_, m)| m.as_str()),
+            Some("restore|new-book.txt|0|0")
+        );
+    }
+
+    /// 回归测试（换书页码来回跳）：restore 回复必须携带被查询的 book key。
+    /// WebView 依赖它丢弃换书前在途的旧书回复，否则旧书进度会套到新书上。
+    #[test]
+    fn restore_reply_carries_the_requested_book_key() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        host::storage::set(&progress_key("old.txt"), "967|9058").unwrap();
+        host::storage::set(&progress_key("new.txt"), "0|0").unwrap();
+
+        let mut p = ReaderPlugin;
+        // 新书查询只能拿到新书的 key 与存档，绝不能串成旧书的 967|9058
+        p.handle("reader", ViewEvent::Message("restore|new.txt".into()), &host.invocation())
+            .unwrap();
+        assert_eq!(
+            host.view_messages().last().map(|(_, m)| m.as_str()),
+            Some("restore|new.txt|0|0")
+        );
+
+        p.handle("reader", ViewEvent::Message("restore|old.txt".into()), &host.invocation())
+            .unwrap();
+        assert_eq!(
+            host.view_messages().last().map(|(_, m)| m.as_str()),
+            Some("restore|old.txt|967|9058")
+        );
     }
 
     /// 当前书写入后应可被其他窗口发现：book-current 回传 book key，
