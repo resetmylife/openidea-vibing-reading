@@ -88,16 +88,27 @@
   #tocMask { position: absolute; inset: 0; z-index: 9; display: none; }
   #tocMask.open { display: block; }
   /* ---------- boss key blind ---------- */
+  /* 跟随当前 IDE 主题：背景/前景配色、等宽字体、字号都用注入的 --openidea-* 变量。
+     加行号 gutter，让它看起来像真实代码编辑器。行高无注入变量，用固定值近似。 */
   #blind {
     position: fixed; inset: 0; z-index: 100; display: none;
-    flex-direction: column; gap: 2px; padding: 26px 40px;
+    flex-direction: column; gap: 0; padding: 10px 0;
     background: var(--openidea-bg, #fff);
-    color: var(--openidea-fg-muted, #999);
+    color: var(--openidea-fg, #333);
     font-family: var(--openidea-font-mono, monospace);
-    font-size: 13px; line-height: 1.7;
+    font-size: var(--openidea-font-size, 13px); line-height: 1.65;
+    counter-reset: code-line;
   }
   #blind.show { display: flex; }
-  #blind .fake { opacity: 0.42; white-space: pre; }
+  #blind .fake {
+    counter-increment: code-line; position: relative;
+    padding: 0 40px 0 4.6em; white-space: pre; overflow: hidden;
+  }
+  #blind .fake::before {
+    content: counter(code-line); position: absolute; left: 0;
+    width: 3.2em; padding-right: 0.9em; text-align: right;
+    color: var(--openidea-fg-muted, #999); opacity: 0.55; user-select: none;
+  }
 
   /* ---------- loading / error ---------- */
   #overlay {
@@ -137,7 +148,7 @@
     <select id="chapterSel" title="章节"></select>
     <button id="btnNextCh" title="下一章">章 ›</button>
     <button id="btnOpen" title="打开本地电子书">打开书籍…</button>
-    <button id="btnBoss" title="老板键：隐藏/显示阅读内容（Ctrl+3）">老板键</button>
+    <button id="btnBoss" title="老板键：隐藏/显示阅读内容（默认 Ctrl+3，可在 设置 › 按键映射 中改键）">老板键</button>
     <button id="btnFontMinus" title="减小字号">A-</button>
     <button id="btnFontPlus" title="增大字号">A+</button>
     <button id="btnLine" title="切换行距">行距</button>
